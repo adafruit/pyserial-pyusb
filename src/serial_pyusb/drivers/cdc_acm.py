@@ -113,6 +113,16 @@ class CDCACMDriver(USBSerialDriver):
         self._rts = state
         self._send_line_state()
 
+    def set_dtr_rts(self, dtr: bool, rts: bool):
+        """Set both DTR and RTS in a single SET_CONTROL_LINE_STATE.
+
+        CDC ACM has no per-line mask (the wValue always carries both
+        bits), so this is the natural atomic combined path.
+        """
+        self._dtr = dtr
+        self._rts = rts
+        self._send_line_state()
+
     def set_break(self, state: bool):
         # SEND_BREAK: wValue = duration in ms, 0xFFFF = on until cleared, 0 = off
         value = 0xFFFF if state else 0x0000

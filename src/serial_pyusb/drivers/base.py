@@ -1,7 +1,11 @@
 """Base class for USB serial drivers."""
 
+import logging
+
 import usb.core
 import usb.util
+
+logger = logging.getLogger(__name__)
 
 
 class USBSerialDriver:
@@ -74,9 +78,11 @@ class USBSerialDriver:
     # -- Data transfer --
 
     def write(self, data: bytes, timeout: int = 0) -> int:
+        logger.debug("USBSerialDriver.write: ep=0x%02x len=%d timeout=%d", self._ep_out, len(data), timeout)
         return self.dev.write(self._ep_out, data, timeout=timeout)
 
     def read(self, size: int, timeout: int = 0) -> bytes:
+        logger.debug("USBSerialDriver.read: ep=0x%02x size=%d timeout=%d", self._ep_in, size, timeout)
         return bytes(self.dev.read(self._ep_in, size, timeout=timeout))
 
     @classmethod

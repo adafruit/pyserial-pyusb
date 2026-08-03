@@ -29,6 +29,8 @@ from serial.serialutil import (
     to_bytes,
 )
 
+logger = logging.getLogger(__name__)
+
 from serial_pyusb.drivers.cp210x import CP210xDriver
 from serial_pyusb.drivers.cdc_acm import CDCACMDriver
 
@@ -69,7 +71,7 @@ class Serial(SerialBase):
         self._usb_dev = None
         self._driver = None
         self._driver_cls = None
-        self.logger = None
+        self.logger = logger  # use module-level logger by default
         self._last_baudrate = None
         self._last_line_params = None
         self._read_buf = bytearray()
@@ -82,6 +84,8 @@ class Serial(SerialBase):
             raise SerialException("Port must be configured before it can be used.")
 
         params = self._parse_url(self.portstr)
+        logger.debug("Serial.open: portstr=%r host=%r vid=0x%04x pid=0x%04x",
+                     self.portstr, params.get("host"), params.get("vid"), params.get("pid"))
 
         if self._backend is not None:
             # Reopen after close — use reconnect logic which reuses the
@@ -89,10 +93,15 @@ class Serial(SerialBase):
             # (USB/IP servers are often single-connection).
             self.is_open = True
             self._reconnect_driver()
-            if not self._dsrdtr:
-                self._update_dtr_state()
-            if not self._rtscts:
-                self._update_rts_state()
+            # Only restore DTR/RTS if the caller wants automatic control.
+            # When _AUTO_RECONNECT is False (e.g. esptool --before=no-reset),
+            # the caller manages DTR/RTS manually and toggling them here
+            # would reset the chip out of the stub flasher.
+            if self._AUTO_RECONNECT:
+                if not self._dsrdtr:
+                    self._update_dtr_state()
+                if not self._rtscts:
+                    self._update_rts_state()
             return
 
         if params["host"] is not None:
@@ -147,14 +156,37 @@ class Serial(SerialBase):
             self._update_rts_state()
 
     def close(self):
-        if self.is_open:
+        was_open = self.is_open
+        if was_open:
             try:
                 self._driver.close()
             except Exception:
                 pass
             self._driver = None
-            # Keep self._backend and self._usb_dev alive for reuse on reopen
             self.is_open = False
+        # Release the backend's TCP socket(s) to the USB/IP bridge.
+        # _UsbipConnection and USBIPBackend hold each other in a
+        # reference cycle, so leaving cleanup to GC lets sockets
+        # accumulate on the bridge until ENFILE. Reopen still works:
+        # _get_conn re-imports a fresh socket on demand. _backend
+        # and _usb_dev references are kept so reopen can rebuild
+        # the driver without rerunning device discovery.
+        #
+        # Always close the backend even if open() failed partway
+        # through (e.g. driver init timed out) — otherwise the
+        # TCP socket is leaked because is_open was never set.
+        backend = self._backend
+        if backend is not None and hasattr(backend, "close"):
+            try:
+                backend.close()
+            except Exception:
+                pass
+        if not was_open:
+            # Don't keep a dead backend around for a "reopen" that
+            # will never succeed.  Clear _usb_dev too so a fresh
+            # open() re-discovers the device.
+            self._backend = None
+            self._usb_dev = None
         super().close()
 
     def _reconfigure_port(self):
@@ -252,6 +284,14 @@ class Serial(SerialBase):
     _RECONNECT_TIMEOUT = 5.0
     _RECONNECT_INTERVAL = 0.1
 
+    # When False, read/write errors propagate to the caller instead of
+    # silently opening a new TCP connection to the USB/IP server. Useful
+    # when flashing through an on-board USB-UART (e.g. CP2102N) whose own
+    # USB device doesn't disappear during the DUT reset -- the caller's
+    # higher-level retry (e.g. esptool's connect_attempts) handles
+    # recovery without churning fresh imports on the bridge.
+    _AUTO_RECONNECT = True
+
     def _is_connection_error(self, exc):
         """Return True if the USBError indicates a broken connection."""
         msg = str(exc).lower()
@@ -339,6 +379,8 @@ class Serial(SerialBase):
                 if "timeout" in str(e).lower():
                     break
                 if self._is_connection_error(e):
+                    if not self._AUTO_RECONNECT:
+                        raise SerialException(f"USB read error: {e}")
                     if self.logger:
                         self.logger.info("read: connection lost, reconnecting...")
                     self._reconnect_driver()
@@ -365,14 +407,14 @@ class Serial(SerialBase):
         else:
             usb_timeout = int(self._write_timeout * 1000)
 
-        if self.logger:
-            self.logger.debug("write %d bytes: %s", len(data), data.hex())
+        self.logger.debug("write %d bytes: %s", len(data), data.hex())
         try:
             return self._driver.write(data, timeout=usb_timeout)
         except usb.core.USBError as e:
             if self._is_connection_error(e):
-                if self.logger:
-                    self.logger.info("write: connection lost, reconnecting...")
+                if not self._AUTO_RECONNECT:
+                    raise SerialException(f"USB write error: {e}")
+                self.logger.info("write: connection lost, reconnecting...")
                 self._reconnect_driver()
                 return self._driver.write(data, timeout=usb_timeout)
             raise SerialException(f"USB write error: {e}")
@@ -381,15 +423,15 @@ class Serial(SerialBase):
     def in_waiting(self):
         if not self.is_open:
             raise PortNotOpenError()
-        # USB bulk endpoints don't have a queryable input buffer size
-        return 0
+        # Report any bytes already buffered from a previous USB bulk read.
+        return len(self._read_buf)
 
     def reset_input_buffer(self):
         if not self.is_open:
             raise PortNotOpenError()
-        # USB bulk endpoints don't buffer data on our side, so there's
-        # nothing to drain.  Attempting a short-timeout USB read over
-        # USB/IP is expensive due to server-side timeout margins.
+        # Clear the internal read buffer so that stale data from a
+        # previous bulk read does not contaminate the next caller.
+        self._read_buf.clear()
 
     def reset_output_buffer(self):
         if not self.is_open:
@@ -404,6 +446,29 @@ class Serial(SerialBase):
     def setRTS(self, state):
         self.rts = state
 
+    def setDTRandRTS(self, dtr=False, rts=False):
+        """Set DTR and RTS atomically in a single control transfer.
+
+        This is the pyusb equivalent of the TIOCMSET ioctl that
+        esptool's UnixTightReset._setDTRandRTS uses on real tty ports.
+        Atomic combined writes are required for the ESP32 auto-reset
+        circuit: the EN/BOOT strapping transition must happen in one
+        SET_MHS so EN rises at the same instant BOOT falls.
+        """
+        if not self.is_open:
+            raise PortNotOpenError()
+        # Keep pyserial's tracked state in sync.
+        self._dtr_state = bool(dtr)
+        self._rts_state = bool(rts)
+        try:
+            self._driver.set_dtr_rts(bool(dtr), bool(rts))
+        except usb.core.USBError as e:
+            if self._is_connection_error(e) and self._AUTO_RECONNECT:
+                self._reconnect_driver()
+                self._driver.set_dtr_rts(bool(dtr), bool(rts))
+            else:
+                raise
+
     def flush(self):
         if not self.is_open:
             return
@@ -415,7 +480,7 @@ class Serial(SerialBase):
             try:
                 self._driver.set_rts(self._rts_state)
             except usb.core.USBError as e:
-                if self._is_connection_error(e):
+                if self._is_connection_error(e) and self._AUTO_RECONNECT:
                     self._reconnect_driver()
                     self._driver.set_rts(self._rts_state)
                 else:
@@ -426,7 +491,7 @@ class Serial(SerialBase):
             try:
                 self._driver.set_dtr(self._dtr_state)
             except usb.core.USBError as e:
-                if self._is_connection_error(e):
+                if self._is_connection_error(e) and self._AUTO_RECONNECT:
                     self._reconnect_driver()
                     self._driver.set_dtr(self._dtr_state)
                 else:
