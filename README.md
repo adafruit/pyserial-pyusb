@@ -17,16 +17,15 @@ client.
 
 ## Install
 
-Install both from git. The `usbip` extra asks for
-`pyusb-usbip-backend>=0.1.0`, but that version does not exist yet: PyPI has
-only `0.0.1`, and the repository is versioned from git tags where `0.0.1` is
-also the newest, so a source install reports `0.0.2.dev`. Until `0.1.0` is
-tagged, `pip install pyserial-pyusb[usbip]` cannot resolve.
+Both packages are published, so PyPI is fine:
 
 ```bash
-python -m pip install git+https://github.com/adafruit/pyusb-usbip-backend
-python -m pip install git+https://github.com/adafruit/pyserial-pyusb
+python -m pip install pyserial-pyusb pyusb-usbip-backend
 ```
+
+Do not use the `usbip` extra. It requires `pyusb-usbip-backend>=0.1.0`, and no
+such version has been tagged or published, so `pip install
+pyserial-pyusb[usbip]` cannot resolve. Naming the two packages works instead.
 
 Requires Python 3.9 or newer, `pyserial>=3.5` and `pyusb>=1.3.1`.
 
